@@ -2,25 +2,43 @@ import io
 import logging
 import re
 
+from lxml import etree
 from stdnum.be import vat as be_vat
 
-from odoo import _, api, fields, models, Command
+from odoo import Command, _, api, fields, models
 from odoo.tools import formatLang, frozendict, html2plaintext, html_escape, pdf, str2bool, unique
+from odoo.tools.float_utils import float_compare
+
+from odoo.addons.account.tools import dict_to_xml
 from odoo.addons.account_edi_ubl_cii.models.account_edi_common import (
     EAS_MAPPING,
-    FloatFmt,
     GST_COUNTRY_CODES,
+    FloatFmt,
 )
-from odoo.addons.account_edi_ubl_cii.tools.ubl_20_optional_fields import PEPPOL_INVOICE_OPTIONAL_FIELDS, PEPPOL_INVOICE_OPTIONAL_LINE_FIELDS, PEPPOL_CREDIT_NOTE_OPTIONAL_FIELDS, PEPPOL_CREDIT_NOTE_OPTIONAL_LINE_FIELDS
-from odoo.addons.account_edi_ubl_cii.tools import Invoice, CreditNote, DebitNote
+from odoo.addons.account_edi_ubl_cii.tools import CreditNote, DebitNote, Invoice
+from odoo.addons.account_edi_ubl_cii.tools.ubl_20_optional_fields import (
+    PEPPOL_CREDIT_NOTE_OPTIONAL_FIELDS,
+    PEPPOL_CREDIT_NOTE_OPTIONAL_LINE_FIELDS,
+    PEPPOL_INVOICE_OPTIONAL_FIELDS,
+    PEPPOL_INVOICE_OPTIONAL_LINE_FIELDS,
+)
 
 _logger = logging.getLogger(__name__)
+
+UBL_NAMESPACES = {
+    'cbc': "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2",
+    'cac': "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2",
+}
 
 
 class AccountEdiUBL(models.AbstractModel):
     _name = "account.edi.ubl"
     _inherit = 'account.edi.common'
     _description = "Base helpers for UBL"
+
+    def _find_value(self, xpath, tree, nsmap=False):
+        # EXTENDS account.edi.common
+        return super()._find_value(xpath, tree, UBL_NAMESPACES)
 
     # -------------------------------------------------------------------------
     # BASE LINES HELPERS
@@ -85,6 +103,30 @@ class AccountEdiUBL(models.AbstractModel):
         :return:    True if the 'base_line' is a cash rounding line, False otherwise.
         """
         return base_line['special_type'] == 'cash_rounding'
+
+    def _ubl_should_export_early_payment_discount_as_line(self, vals):
+        """ Indicate if the early payment discount lines are exported as lines, or as document level allowances/charges.
+
+        :param vals:    Some custom data.
+        :return:        True to export them as lines, False as allowances/charges.
+        """
+        return True
+
+    def _ubl_should_export_global_discount_as_line(self, vals):
+        """ Indicate if the global discount lines are exported as lines, or as document level allowances/charges.
+
+        :param vals:    Some custom data.
+        :return:        True to export them as lines, False as allowances/charges.
+        """
+        return True
+
+    def _ubl_should_export_cash_rounding_as_line(self, vals):
+        """ Indicate if the cash rounding lines are exported as lines, or in PayableRoundingAmount.
+
+        :param vals:    Some custom data.
+        :return:        True to export them as lines, False in PayableRoundingAmount.
+        """
+        return True
 
     def _ubl_default_tax_category_grouping_key(self, base_line, tax_data, vals, currency):
         """ Give the values about the tax category for a given tax.
@@ -284,12 +326,6 @@ class AccountEdiUBL(models.AbstractModel):
             return tax.amount_type in ('fixed', 'code') and not tax.include_base_amount
 
         new_base_lines = AccountTax._dispatch_taxes_into_new_base_lines(base_lines, company, exclude_function)
-
-        # fixed tax are not affected by discount, so the removed_tax_data_base_lines should get their discount remove
-        # to have the total equal to the fixed tax
-        for new_base_line in new_base_lines:
-            for removed_taxes_data_base_line in new_base_line['removed_taxes_data_base_lines']:
-                removed_taxes_data_base_line['discount'] = 0
 
         def aggregate_function(target_base_line, base_line):
             target_base_line.setdefault('_aggregated_quantity', 0.0)
@@ -1228,7 +1264,7 @@ class AccountEdiUBL(models.AbstractModel):
             'cbc:ChargeIndicator': {'_text': 'true' if is_charge else 'false'},
             'cbc:MultiplierFactorNumeric': {'_text': abs(percent)},
             'cbc:AllowanceChargeReasonCode': {'_text': 'ADK' if is_charge else '95'},
-            'cbc:AllowanceChargeReason': {'_text': _("Discount")},
+            'cbc:AllowanceChargeReason': {'_text': _("Charge") if is_charge else _("Discount")},
             'cbc:Amount': {
                 '_text': FloatFmt(abs(amount), max_dp=currency.decimal_places),
                 'currencyID': currency.name,
@@ -1316,7 +1352,6 @@ class AccountEdiUBL(models.AbstractModel):
         }
 
     def _ubl_add_line_period_nodes(self, vals):
-        # DEPRECATED
         nodes = vals['line_node']['cac:InvoicePeriod'] = []
 
         if self._is_document(vals, 'invoice', 'credit_note', 'self_invoice', 'self_credit_note'):
@@ -1336,6 +1371,12 @@ class AccountEdiUBL(models.AbstractModel):
     def _line_nodes_filter_base_lines(self, vals, filter_function=None):
         index = 1
         for base_line in vals['base_lines']:
+            if (
+                (self._ubl_is_early_payment_base_line(base_line) and not self._ubl_should_export_early_payment_discount_as_line(vals))
+                or (self._ubl_is_global_discount_base_line(base_line) and not self._ubl_should_export_global_discount_as_line(vals))
+                or (self._ubl_is_cash_rounding_base_line(base_line) and not self._ubl_should_export_cash_rounding_as_line(vals))
+            ):
+                continue
             if not filter_function or filter_function(base_line):
                 line_vals = {'base_line': base_line, 'index': index}
                 line_node = {}
@@ -1405,9 +1446,17 @@ class AccountEdiUBL(models.AbstractModel):
         if not country_code:
             return
 
-        if commercial_partner.vat and commercial_partner.vat != '/':
-            vat = commercial_partner.vat
-            country_code = commercial_partner.country_id.code
+        vat = commercial_partner.vat
+        if (
+            self._is_document(vals, 'invoice', 'credit_note', 'self_invoice', 'self_credit_note')
+            and commercial_partner == vals['company'].partner_id
+        ):
+            fiscal_position = vals['invoice'].fiscal_position_id
+            if fiscal_position.foreign_vat:
+                vat = fiscal_position.foreign_vat
+                country_code = fiscal_position.country_id.code
+
+        if vat and vat != '/':
             if country_code in GST_COUNTRY_CODES:
                 tax_scheme_id = 'GST'
             else:
@@ -1424,6 +1473,9 @@ class AccountEdiUBL(models.AbstractModel):
                     'cbc:ID': {'_text': tax_scheme_id},
                 },
             })
+
+    def _need_party_tax_scheme_nodes(self, vals):
+        return True
 
     def _ubl_add_party_tax_scheme_nodes(self, vals):
         vals['party_node']['cac:PartyTaxScheme'] = []
@@ -1708,6 +1760,7 @@ class AccountEdiUBL(models.AbstractModel):
         self._ubl_add_line_invoiced_quantity_node(vals)
         self._ubl_add_line_allowance_charge_nodes(vals)
         self._ubl_add_line_extension_amount_node(vals)
+        self._ubl_add_line_period_nodes(vals)
         self._ubl_add_line_pricing_reference_node(vals)
         self._ubl_add_line_tax_totals_nodes(vals)
         self._ubl_add_line_item_node(vals)
@@ -1725,6 +1778,7 @@ class AccountEdiUBL(models.AbstractModel):
         self._ubl_add_line_credited_quantity_node(vals)
         self._ubl_add_line_allowance_charge_nodes(vals)
         self._ubl_add_line_extension_amount_node(vals)
+        self._ubl_add_line_period_nodes(vals)
         self._ubl_add_line_pricing_reference_node(vals)
         self._ubl_add_line_tax_totals_nodes(vals)
         self._ubl_add_line_item_node(vals)
@@ -1742,6 +1796,7 @@ class AccountEdiUBL(models.AbstractModel):
         self._ubl_add_line_debited_quantity_node(vals)
         self._ubl_add_line_allowance_charge_nodes(vals)
         self._ubl_add_line_extension_amount_node(vals)
+        self._ubl_add_line_period_nodes(vals)
         self._ubl_add_line_pricing_reference_node(vals)
         self._ubl_add_line_tax_totals_nodes(vals)
         self._ubl_add_line_item_node(vals)
@@ -2051,6 +2106,12 @@ class AccountEdiUBL(models.AbstractModel):
 
     def _ubl_add_allowance_charge_nodes(self, vals):
         vals['document_node']['cac:AllowanceCharge'] = []
+
+        if self._is_document(vals, 'invoice', 'credit_note', 'self_invoice', 'self_credit_note'):
+            if not self._ubl_should_export_early_payment_discount_as_line(vals):
+                self._ubl_add_allowance_charge_nodes_early_payment_discount(vals)
+            if not self._ubl_should_export_global_discount_as_line(vals):
+                self._ubl_add_allowance_charge_nodes_global_discount(vals)
 
     def _ubl_get_tax_category_node(self, vals, tax_category):
         """ Generate the node 'cac:TaxCategory' in 'cac:SubTotal'.
@@ -2465,9 +2526,6 @@ class AccountEdiUBL(models.AbstractModel):
         self._ubl_add_legal_monetary_total_prepaid_payable_amount_node(sub_vals)
 
     def _fill_document_values_invoice(self, vals):
-        document_node = vals['document_node']
-        document_node['_template'] = Invoice
-        document_node['_nsmap'][None] = "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
         self._ubl_add_version_id_node(vals)
         self._ubl_add_customization_id_node(vals)
         self._ubl_add_profile_id_node(vals)
@@ -2492,9 +2550,6 @@ class AccountEdiUBL(models.AbstractModel):
         self._ubl_add_legal_monetary_total_node(vals)
 
     def _fill_document_values_credit_note(self, vals):
-        document_node = vals['document_node']
-        document_node['_template'] = CreditNote
-        document_node['_nsmap'][None] = "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2"
         self._ubl_add_version_id_node(vals)
         self._ubl_add_customization_id_node(vals)
         self._ubl_add_profile_id_node(vals)
@@ -2518,9 +2573,6 @@ class AccountEdiUBL(models.AbstractModel):
         self._ubl_add_legal_monetary_total_node(vals)
 
     def _fill_document_values_debit_note(self, vals):
-        document_node = vals['document_node']
-        document_node['_template'] = DebitNote
-        document_node['_nsmap'][None] = "urn:oasis:names:specification:ubl:schema:xsd:DebitNote-2"
         self._ubl_add_version_id_node(vals)
         self._ubl_add_customization_id_node(vals)
         self._ubl_add_profile_id_node(vals)
@@ -2542,11 +2594,31 @@ class AccountEdiUBL(models.AbstractModel):
         self._ubl_add_tax_totals_nodes(vals)
         self._ubl_add_requested_monetary_total_node(vals)
 
+    def _fill_template_values(self, vals):
+        if self._is_document(vals, 'invoice', 'self_invoice'):
+            vals['document_node']['_template'] = Invoice
+        elif self._is_document(vals, 'credit_note', 'self_credit_note'):
+            vals['document_node']['_template'] = CreditNote
+        elif self._is_document(vals, 'debit_note'):
+            vals['document_node']['_template'] = DebitNote
+
+    def _fill_nsmap_values(self, vals):
+        nsmap = vals['document_node']['_nsmap']
+
+        if self._is_document(vals, 'invoice', 'self_invoice'):
+            nsmap[None] = "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+        elif self._is_document(vals, 'credit_note', 'self_credit_note'):
+            nsmap[None] = "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2"
+        elif self._is_document(vals, 'debit_note'):
+            nsmap[None] = "urn:oasis:names:specification:ubl:schema:xsd:DebitNote-2"
+
+        nsmap['cac'] = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+        nsmap['cbc'] = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
+        nsmap['ext'] = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2"
+
     def _fill_document_values(self, vals):
-        document_node = vals['document_node']
-        document_node['_nsmap']['cac'] = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
-        document_node['_nsmap']['cbc'] = "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2"
-        document_node['_nsmap']['ext'] = "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2"
+        self._fill_template_values(vals)
+        self._fill_nsmap_values(vals)
 
         if self._is_document(vals, 'invoice', 'self_invoice'):
             self._fill_document_values_invoice(vals)
@@ -2557,6 +2629,34 @@ class AccountEdiUBL(models.AbstractModel):
 
     def _export_document_node_constraints(self, vals):
         return {}
+
+    def _add_invoice_config_vals(self, vals):
+        # Bridges account_move_send.py's _postprocess_invoice_ubl_xml, which builds its own
+        # minimal {'invoice': invoice} vals and expects this method (only ever defined on the
+        # sibling account.edi.xml.ubl_20 branch, and bridged onto the modern vals shape by
+        # account.edi.xml.ubl_bis3's own override) to populate it - reuse the same
+        # _init_invoice_export_values this hierarchy already uses for its own normal export, so
+        # _get_document_nsmap below (and _get_document_type_code_node) have what they need.
+        vals.update(self._init_invoice_export_values(vals['invoice']))
+
+    def _get_document_nsmap(self, vals):
+        # Needed by account_move_send.py's _postprocess_invoice_ubl_xml.
+        return {
+            None: {
+                'invoice': "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2",
+                'self_invoice': "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2",
+                'credit_note': "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2",
+                'self_credit_note': "urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2",
+            }[self._get_document_type(vals)],
+            'cac': "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2",
+            'cbc': "urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2",
+            'ext': "urn:oasis:names:specification:ubl:schema:xsd:CommonExtensionComponents-2",
+        }
+
+    def _get_document_type_code_node(self, invoice, invoice_data):
+        """Returns the `DocumentTypeCode` node tag"""
+        # To be overriden by custom format if required
+        pass
 
     def _export_document(self, vals):
         vals['document_node'] = {
@@ -2586,6 +2686,87 @@ class AccountEdiUBL(models.AbstractModel):
 
         self._define_document_type(vals, document_type)
 
+    def _ubl_get_collapsed_base_line_grouping_key(self, base_line):
+        """ The lines of a collapsed section merged into one: those sharing their taxes, by default.
+        A format adds the values a single line must not mix.
+
+        :param base_line:   A base line of a collapsed section.
+        :return:            A dict, added to the taxes in the grouping key of
+                            account.tax._reduce_base_lines_with_grouping_function.
+        """
+        return {}
+
+    def _preprocess_base_lines(self, invoice, base_lines):
+        """Collapse the base_lines of sections/subsections flagged with 'collapse_composition'.
+
+        For each section or subsection with `collapse_composition` enabled, all of its
+        product base_lines are hidden and replaced by a single base_line per
+        tax group, whose amounts are the sum of the hidden lines it represents.
+
+        base_lines belonging to sections without `collapse_composition` are left untouched.
+        """
+        AccountTax = self.env['account.tax']
+
+        def _get_collapsed_section_line_ids(invoice, base_lines):
+            """Return collapse roots (sections/subsections), their subsections, and the hidden product lines."""
+
+            collapsed_roots = invoice.invoice_line_ids.filtered(
+                lambda line: line.display_type in ('line_section', 'line_subsection')
+                and all([line.collapse_composition, not line.parent_id.collapse_composition]),  # a collapsed subsection of a collapsed section shouldn't be considered as a root
+            )
+            hidden_lines = [
+                bl for bl in base_lines
+                if bl['record'].parent_id in collapsed_roots  # children of a collapsed section
+                or bl['record'].parent_id.parent_id in collapsed_roots  # children of a standalone collapsed subsection
+            ]
+            return collapsed_roots, hidden_lines
+
+        def _get_collapsed_section_base_lines(invoice, hidden_base_lines, collapsed_roots):
+            """For each collapsed (section/subsection), return one base_line per tax group."""
+
+            result = []
+            for section in collapsed_roots:
+                section_bls = [
+                    bl for bl in hidden_base_lines
+                    if section in (bl['record'].parent_id, bl['record'].parent_id.parent_id)
+                ]
+                if not section_bls:
+                    continue
+
+                reduced_lines = AccountTax._reduce_base_lines_with_grouping_function(
+                    section_bls,
+                    grouping_function=self._ubl_get_collapsed_base_line_grouping_key,
+                )
+
+                for bl in reduced_lines:
+                    bl.update({
+                        'name': section.name,
+                        '_line_name': section.name,
+                        'product_id': self.env['product.product'],
+                    })
+                result.extend(reduced_lines)
+            return result
+
+        collapsed_roots, hidden_lines = _get_collapsed_section_line_ids(invoice, base_lines)
+        if not hidden_lines:
+            return base_lines
+
+        # Keep the original document order
+        # A hidden line is dropped, and its section's collapsed lines are inserted once, in place of its first hidden line.
+        preprocessed_base_lines = []
+        inserted_sections = set()
+        for bl in base_lines:
+            if bl not in hidden_lines:
+                preprocessed_base_lines.append(bl)
+                continue
+            record = bl['record']
+            section = record.parent_id if record.parent_id in collapsed_roots else record.parent_id.parent_id
+            if section not in inserted_sections:
+                preprocessed_base_lines += _get_collapsed_section_base_lines(invoice, hidden_lines, [section])
+                inserted_sections.add(section)
+
+        return preprocessed_base_lines
+
     def _init_invoice_export_values(self, invoice):
         vals = {'invoice': invoice.with_context(lang=invoice.partner_id.lang)}
 
@@ -2605,12 +2786,32 @@ class AccountEdiUBL(models.AbstractModel):
         self._ubl_add_values_customer(vals, customer)
         self._ubl_add_values_delivery(vals, delivery)
 
-        vals['base_lines'], vals['tax_lines'] = invoice._get_rounded_base_and_tax_lines()
+        base_lines, vals['tax_lines'] = invoice._get_rounded_base_and_tax_lines()
+        vals['base_lines'] = self._preprocess_base_lines(invoice, base_lines)
         return vals
 
     def _export_invoice(self, invoice):
+        """ Generates an UBL 2.1 xml for a given invoice, using the new dict_to_xml helpers. """
+
+        # 1. Validate the structure of the taxes
+        self._validate_taxes(invoice.invoice_line_ids.tax_ids)
+
+        # 2. Instantiate the XML builder
         vals = self._init_invoice_export_values(invoice)
-        return self._export_document(vals)
+        self._export_document(vals)
+
+        # 3. Run constraints
+        errors = [constraint for constraint in vals['constraints'].values() if constraint]
+
+        # 4. Render the XML
+        xml_content = dict_to_xml(
+            vals['document_node'],
+            nsmap=vals['document_node']['_nsmap'],
+            template=vals['document_node']['_template']
+        )
+
+        # 5. Format the XML
+        return etree.tostring(xml_content, xml_declaration=True, encoding='UTF-8'), set(errors)
 
     # -------------------------------------------------------------------------
     # IMPORT: INVOICE
@@ -2618,6 +2819,21 @@ class AccountEdiUBL(models.AbstractModel):
 
     def _import_ubl_init_collected_values(self, invoice, collected_values):
         return self._import_init_collected_values(invoice, collected_values)
+
+    def _get_import_document_amount_sign(self, tree):
+        """
+        In UBL, an invoice has tag 'Invoice' and a credit note has tag 'CreditNote'. However, a credit note can be
+        expressed as an invoice with negative amounts. For this case, we need a factor to take the opposite
+        of each quantity in the invoice.
+        """
+        if tree.tag == '{urn:oasis:names:specification:ubl:schema:xsd:Invoice-2}Invoice':
+            amount_node = tree.find('.//{*}LegalMonetaryTotal/{*}TaxInclusiveAmount')
+            if amount_node is not None and float(amount_node.text) < 0:
+                return 'refund', -1
+            return 'invoice', 1
+        if tree.tag == '{urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2}CreditNote':
+            return 'refund', 1
+        return None, None
 
     def _import_ubl_invoice_document_sign(self, collected_values):
         self._import_invoice_document_sign(collected_values)
@@ -2634,8 +2850,13 @@ class AccountEdiUBL(models.AbstractModel):
         if party_node is None:
             return
 
+        # Only take the CompanyID of a PartyTaxScheme using a VAT scheme (e.g. not the Peppol endpoint with its EAS)
+        customer_values['vat'] = next((
+            node.findtext('./{*}CompanyID')
+            for node in party_node.iterfind('./{*}PartyTaxScheme')
+            if (node.findtext('./{*}TaxScheme/{*}ID') or '').upper() in ('VAT', 'GST', 'NOT_EU_VAT', '63')
+        ), None)
         for key, xpaths in (
-            ('vat', [".//{*}CompanyID"]),
             ('phone', [".//{*}Telephone"]),
             ('name', [
                 ".//{*}RegistrationName",
@@ -2704,7 +2925,7 @@ class AccountEdiUBL(models.AbstractModel):
         tree = collected_values['tree']
         due_date_str = tree.findtext('./{*}DueDate')
         if not due_date_str:
-            due_date_str = tree.findtext('./{*}PaymentDueDate')
+            due_date_str = tree.findtext('./{*}PaymentMeans/{*}PaymentDueDate')
         if due_date_str:
             collected_values['to_write']['invoice_date_due'] = fields.Date.from_string(due_date_str)
 
@@ -2739,6 +2960,7 @@ class AccountEdiUBL(models.AbstractModel):
                 pattern = f'{prefix}\\d{{{sequence.padding}}}{suffix}'
                 refs = re.findall(pattern, ' '.join([desc.text for desc in tree.findall('.//{*}Item/{*}Description') if desc.text]))
                 invoice_origin = ' '.join(refs)
+                collected_values['file_data']['invoice_origin_from_description'] = bool(invoice_origin)
 
         if invoice_origin:
             collected_values['to_write']['invoice_origin'] = invoice_origin
@@ -2900,6 +3122,7 @@ class AccountEdiUBL(models.AbstractModel):
                 'percentage': percentage,
             })
             allowance_charge_values['attempt_tax_values'] = tax_values = {
+                'name': reason,
                 'amount_type': 'percent',
                 'type_tax_use': odoo_document_type,
                 'ubl_cii_tax_category_code': category_code,
@@ -2980,6 +3203,12 @@ class AccountEdiUBL(models.AbstractModel):
                 'reason': reason,
                 'reason_code': reason_code,
             }
+
+    def _fix_price_unit_quantity_discount(self, quantity, discount, price_unit, line_extension_amount, currency):
+        """Used in l10n_fr_pdp to recompute the quantity, discount and price unit so they match the line extension amounts"""
+        # TO OVERRIDE
+        # TODO: Remove this when french enforces stricter rules
+        return quantity, discount, price_unit
 
     def _import_ubl_invoice_line_add_price_unit_quantity_discount(self, collected_values):
         file_document_sign = collected_values['file_document_sign']
@@ -3095,6 +3324,8 @@ class AccountEdiUBL(models.AbstractModel):
         gross_subtotal = price_unit * quantity
         discount = (discount_amount * 100 / gross_subtotal) if gross_subtotal else 0.0
 
+        quantity, discount, price_unit = self._fix_price_unit_quantity_discount(quantity, discount, price_unit, line_extension_amount, currency)
+
         to_write = collected_values['to_write']
         to_write['quantity'] = quantity
         to_write['price_unit'] = price_unit
@@ -3161,7 +3392,6 @@ class AccountEdiUBL(models.AbstractModel):
         }
 
     def _import_ubl_invoice_line_add_deferred_dates(self, collected_values):
-        # DEPRECATED
         if not self.module_installed('account_accountant'):
             return
 
@@ -3209,7 +3439,14 @@ class AccountEdiUBL(models.AbstractModel):
         return tax_values
 
     def _import_ubl_invoice_line_prepare_charge_tax_values(self, collected_values, charge):
-        if charge['reason_code'] != 'AEO':
+        discount_precision_digits = self.env['decimal.precision'].precision_get('Discount')
+        if (
+            charge['reason_code'] != 'AEO'
+            # Since a fixed tax is not affected by the discount, if the discount is 100.0,
+            # we don't search for a matching tax since it will create a tax amount that is not expected
+            # for the document.
+            or not float_compare(collected_values['to_write']['discount'], 100.0, precision_digits=discount_precision_digits)
+        ):
             return
 
         odoo_document_type = collected_values['odoo_document_type']
@@ -3293,9 +3530,10 @@ class AccountEdiUBL(models.AbstractModel):
                 # Extract information about allowance / charges.
                 self._import_ubl_invoice_line_add_allowance_charges_values(line_collected_values)
 
-                # name / quantity / price_unit / discount
+                # name / quantity / price_unit / discount/ deferred_start_date / deferred_end_date
                 self._import_ubl_invoice_line_add_name(line_collected_values)
                 self._import_ubl_invoice_line_add_price_unit_quantity_discount(line_collected_values)
+                self._import_ubl_invoice_line_add_deferred_dates(line_collected_values)
 
                 # product / product_uom / taxes
                 self._import_ubl_invoice_line_add_product_values(line_collected_values)

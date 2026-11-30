@@ -330,8 +330,8 @@ class TestSaleOrder(SaleCommon):
 
     def test_discount_rounding(self):
         """
-            Check the discount is properly rounded and the price subtotal
-            computed with this rounded discount
+            Check the discount is not rounded and the price subtotal
+            is computed with the discount as provided
         """
         sale_order = self.env['sale.order'].create({
             'partner_id': self.partner.id,
@@ -342,8 +342,8 @@ class TestSaleOrder(SaleCommon):
                 'discount': 74.246,
             })]
         })
-        self.assertEqual(sale_order.order_line.price_subtotal, 49.44, "Subtotal should be equal to 192 * (1 - 0.7425)")
-        self.assertEqual(sale_order.order_line.discount, 74.25)
+        self.assertEqual(sale_order.order_line.price_subtotal, 49.45, "Subtotal should be equal to 192 * (1 - 0.74246)")
+        self.assertEqual(sale_order.order_line.discount, 74.246)
 
     def test_tax_amount_rounding(self):
         """ Check order amounts are rounded according to settings """
@@ -448,6 +448,22 @@ class TestSaleOrder(SaleCommon):
         self.assertFalse(
             self.env['ir.cron.trigger'].search_count([('cron_id', '=', self.async_emails_cron.id)]),
             msg="The email should be sent synchronously when requested by the cron.",
+        )
+
+    def test_async_emails_payment_email_keeps_the_pending_email(self):
+        """ Test that a payment email does not replace the email that still waits. """
+        self.env['ir.config_parameter'].set_param('sale.async_emails', 'True')
+        payment_email_template = self.env.ref('sale.mail_template_sale_payment_executed')
+        self.sale_order._send_order_notification_mail(self.confirmation_email_template)
+
+        with patch.object(
+            self.registry['sale.order'], 'message_post_with_source', autospec=True,
+        ) as message_post_mock:
+            self.sale_order._send_order_notification_mail(payment_email_template)
+        message_post_mock.assert_not_called()
+        self.assertEqual(
+            self.sale_order.pending_email_template_id, self.confirmation_email_template,
+            msg="The confirmation email should keep waiting for the cron.",
         )
 
     def test_scheduled_mark_so_as_sent(self):

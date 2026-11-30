@@ -1,6 +1,6 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 from collections import defaultdict
-from datetime import date, datetime, time
+from datetime import datetime
 
 from odoo import api, fields, models, _
 from odoo.exceptions import UserError, ValidationError
@@ -176,19 +176,14 @@ class ProductProduct(models.Model):
         help="Technical field to correctly show the currently selected company's currency that corresponds "
              "to the totaled value of the product's valuation layers")
 
-    @api.depends_context('to_date', 'company', 'warehouse_id')
+    @api.depends_context('to_date', 'company', 'allowed_company_ids', 'warehouse_id')
     @api.depends('cost_method', 'stock_move_ids.value', 'standard_price')
     def _compute_value(self):
         company_id = self.env.company
         self.company_currency_id = company_id.currency_id
         products = self._with_valuation_context()
 
-        at_date = self.env.context.get('to_date')
-        original_value = at_date
-        at_date = fields.Datetime.to_datetime(at_date)
-        if (isinstance(original_value, date) and not isinstance(original_value, datetime)) or \
-            (isinstance(original_value, str) and len(original_value) == 10):
-            at_date = datetime.combine(at_date.date(), time.max)
+        at_date = self.env.company._to_datetime_upper_bound(self.env.context.get('to_date'))
 
         if at_date:
             products = products.with_context(at_date=at_date, to_date=at_date)
@@ -347,6 +342,8 @@ class ProductProduct(models.Model):
             domain &= Domain([('lot_id', '=', False)])
         if date:
             domain &= Domain([('date', '<=', date)])
+        if self.env.context.get('exclude_min_valuation_date'):
+            domain &= Domain([('date', '!=', datetime.min)])
 
         query = self.env['product.value'].sudo()._search(domain)
         query_select = SQL('distinct ON (product_value.product_id) product_value.id')
@@ -357,7 +354,7 @@ class ProductProduct(models.Model):
         return {pv.product_id: pv for pv in product_values}
 
     def _get_last_in(self, date=None):
-        last_in_domain = Domain([('is_in', '=', True), ('product_id', '=', self.id)])
+        last_in_domain = Domain([('is_in', '=', True), ('product_id', '=', self.id), ('company_id', '=', self.env.company.id)])
         if date:
             last_in_domain &= Domain([('date', '<=', date)])
         last_in = self.env['stock.move'].search(last_in_domain, order='date desc, id desc', limit=1)
@@ -393,7 +390,7 @@ class ProductProduct(models.Model):
     def _run_standard_batch(self, at_date=None, lot=None):
         std_price_by_product_id = {product.id: product.standard_price for product in self}
         if at_date:
-            product_value_by_product = self._get_last_product_value(at_date, lot=lot)
+            product_value_by_product = self.with_context(exclude_min_valuation_date=True)._get_last_product_value(at_date, lot=lot)
             std_price_by_product_id = {
                 product.id: product_value_by_product[product].value if product in product_value_by_product else product.standard_price
                 for product in self
@@ -415,7 +412,7 @@ class ProductProduct(models.Model):
         moves_domain = Domain([
             ('product_id', 'in', self._as_query()),
             ('company_id', '=', self.env.company.id),
-            '|', '|', ('is_in', '=', True), ('is_dropship', '=', True), ('is_out', '=', True)
+            '|', ('is_in', '=', True), ('is_out', '=', True)
         ])
         if lot:
             moves_domain &= Domain([
@@ -431,18 +428,19 @@ class ProductProduct(models.Model):
         if oldest_manual_value and self.env['product.product'].concat(*last_manual_value_by_product.keys()) == self:
             moves_domain &= Domain([('date', '>=', oldest_manual_value)])
 
-        product_ids_by_manual_value_date = defaultdict(list)
-        if not lot:
-            for manual_value in last_manual_value_by_product.values():
-                product_ids_by_manual_value_date[manual_value.date].append(manual_value.product_id.id)
+        if lot:
+            quantity_at_oldest_date = oldest_manual_value and lot.with_context(to_date=oldest_manual_value, skip_in_progress=True, allowed_company_ids=self.env.company.ids).product_qty
+        else:
+            products_with_manual_value = self.env['product.product'].concat(*last_manual_value_by_product.keys())
+            # scope the opening qty to the current company, like the replayed moves
+            qty_by_product_id = {
+                product.id: product.qty_available
+                for product in products_with_manual_value.with_context(to_date=oldest_manual_value, allowed_company_ids=self.env.company.ids)
+            }
 
         for manual_value in last_manual_value_by_product.values():
             product = manual_value.product_id
-            if lot:
-                quantity = lot.with_context(to_date=manual_value.date, skip_in_progress=True).product_qty
-            else:
-                quantity = product.with_prefetch(product_ids_by_manual_value_date[manual_value.date]).with_context(to_date=manual_value.date).qty_available
-
+            quantity = quantity_at_oldest_date if lot else qty_by_product_id.get(product.id, 0.0)
             std_price_by_product_id[product.id] = manual_value.value
             quantity_by_product_id[product.id] = quantity
             value_by_product_id[product.id] = manual_value.value * quantity
@@ -456,48 +454,36 @@ class ProductProduct(models.Model):
             order='product_id, date, id'
         )
 
-        if self.env['stock.move'].search_count(moves_domain & Domain('is_dropship', '=', True), limit=1):
-            self._get_moves_with_manual_value(product_ids=self.ids)
-
         # PERF avoid memoryerror
-        move_fields = ['date', 'is_dropship', 'is_in', 'is_out', 'location_dest_id', 'location_id', 'move_line_ids', 'picked', 'value', 'product_id']
+        move_fields = ['date', 'is_in', 'is_out', 'location_dest_id', 'location_id', 'move_line_ids', 'picked', 'value', 'product_id']
         move_line_fields = ['company_id', 'location_id', 'location_dest_id', 'lot_id', 'owner_id', 'picked', 'quantity_product_uom']
 
-        product, valuation_from_date = False, False
-        batch_size = 50000
+        batch_size = self.env['ir.config_parameter'].sudo().get_param('stock_account.move_batch_size', 50000)
 
-        product_move_ids = []
         # Limit the memory usage since it's possible to have millions of stock.move
         for moves_batch in split_every(batch_size, moves.ids):
-            moves_batch = self.env['stock.move'].browse(moves_batch)
-            moves_batch.fetch(['product_id', 'date'])
-
-            for move in moves_batch:
-                if move.product_id != product:
-                    product = move.product_id
-                    valuation_from_date = date_by_product_id.get(product.id)
-                if valuation_from_date and move.date <= valuation_from_date:
-                    continue
-                product_move_ids.append(move.id)
-
-            self.env['stock.move'].invalidate_model()
-
-        for moves_batch in split_every(batch_size, product_move_ids):
             moves_batch = self.env['stock.move'].browse(moves_batch)
             moves_batch.fetch(move_fields)
             moves_batch.move_line_ids.fetch(move_line_fields)
             for move in moves_batch:
-                quantity = quantity_by_product_id.get(move.product_id.id, 0.0)
-                average_cost = std_price_by_product_id.get(move.product_id.id, move.value / move._get_valued_qty() if move._get_valued_qty() else 0)
-                value = value_by_product_id.get(move.product_id.id, 0.0)
-                if move.is_in or move.is_dropship:
+                product_id = move.product_id.id
+                valuation_from_date = date_by_product_id.get(product_id)
+                quantity = quantity_by_product_id.get(product_id, 0.0)
+                if valuation_from_date and move.date <= valuation_from_date:
+                    if move.date > oldest_manual_value:
+                        if move.is_in:
+                            quantity += move._get_valued_qty(lot)
+                        if move.is_out:
+                            quantity -= move._get_valued_qty(lot)
+                        quantity_by_product_id[product_id] = quantity
+                        value_by_product_id[product_id] = std_price_by_product_id.get(product_id, 0.0) * quantity
+                    continue
+
+                average_cost = std_price_by_product_id.get(product_id, move.value / move._get_valued_qty() if move._get_valued_qty() else 0)
+                value = value_by_product_id.get(product_id, 0.0)
+                if move.is_in:
                     in_qty = move._get_valued_qty()
                     in_value = move.value
-                    if move.is_dropship:
-                        ignore_manual_update = False
-                        if self.env.cr.cache.get('moves_with_manual_value', {}).get((at_date, move.product_id)):
-                            ignore_manual_update = move.id not in self.env.cr.cache['moves_with_manual_value'][at_date, move.product_id]
-                        in_value = move.sudo()._get_value(at_date=at_date, forced_std_price=average_cost, ignore_manual_update=ignore_manual_update)
                     if lot:
                         lot_qty = move._get_valued_qty(lot)
                         in_value = (in_value * lot_qty / in_qty) if in_qty else 0
@@ -512,7 +498,7 @@ class ProductProduct(models.Model):
                     elif previous_qty <= 0:
                         average_cost = in_value / in_qty if in_qty else average_cost
                         value = average_cost * quantity
-                if move.is_out or move.is_dropship:
+                if move.is_out:
                     out_qty = move._get_valued_qty()
                     out_value = out_qty * average_cost
                     if lot:
@@ -522,14 +508,13 @@ class ProductProduct(models.Model):
                     value -= out_value
                     quantity -= out_qty
 
-                quantity_by_product_id[move.product_id.id] = quantity
-                std_price_by_product_id[move.product_id.id] = average_cost
-                value_by_product_id[move.product_id.id] = value
+                quantity_by_product_id[product_id] = quantity
+                std_price_by_product_id[product_id] = average_cost
+                value_by_product_id[product_id] = value
 
             self.env['stock.move'].invalidate_model()  # Avoid keeping too many records in cache
             self.env['stock.move.line'].invalidate_model()
 
-        self.env.cr.cache.pop('moves_with_manual_value', None)
         return std_price_by_product_id, value_by_product_id
 
     def _run_fifo_batch(self, at_date=None, lot=None, location=None):
@@ -608,7 +593,7 @@ class ProductProduct(models.Model):
 
         moves_domain = Domain([
             ('product_id', '=', self.id),
-            ('company_id', 'in', self.env.companies.ids),
+            ('company_id', '=', self.env.company.id),
         ])
         if lot:
             moves_domain &= Domain([('move_line_ids.lot_id', 'in', lot.id)])
@@ -652,7 +637,9 @@ class ProductProduct(models.Model):
         products_by_cost_method = defaultdict(set)
         for product in self:
             if product.lot_valuated and product.cost_method != 'standard':
-                product.sudo().with_context(disable_auto_revaluation=True).standard_price = product.avg_cost
+                product.sudo().with_context(
+                    disable_auto_revaluation=True
+                ).standard_price = product.with_context(allowed_company_ids=self.env.company.ids).avg_cost
                 continue
             products_by_cost_method[product.cost_method].add(product.id)
         for cost_method, product_ids in products_by_cost_method.items():
@@ -692,8 +679,8 @@ class ProductProduct(models.Model):
                         if last_in_price_unit := last_in._get_price_unit():
                             product.sudo().with_context(disable_auto_revaluation=True).standard_price = last_in_price_unit
 
-            elif cost_method == 'average':
-                new_standard_price_by_product = self._run_average_batch(force_recompute=True)[0]
+            elif cost_method == 'average' and products:
+                new_standard_price_by_product = products._run_average_batch(force_recompute=True)[0]
                 for product in products:
                     if product.id in new_standard_price_by_product:
                         product.with_context(disable_auto_revaluation=True).sudo().standard_price = new_standard_price_by_product[product.id]

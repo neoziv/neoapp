@@ -10,6 +10,10 @@
     grid-area: search;
 }
 
+.ticket-screen .controls .pos-search-bar {
+    flex-shrink: 0;
+}
+
 .item {
     grid-area: pagination;
 }
@@ -63,9 +67,6 @@
         grid-template-areas: 
             "buttons pagination"
             "search search";
-    }
-    .search .fields {
-        z-index: 2;
     }
 }
 

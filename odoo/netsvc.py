@@ -9,6 +9,7 @@ import os
 import platform
 import pprint
 import sys
+import time
 import threading
 import traceback
 import warnings
@@ -20,6 +21,10 @@ from . import sql_db
 from . import tools
 
 _logger = logging.getLogger(__name__)
+
+
+real_time = time.time.__call__  # ensure we have a non patched time when using freezegun
+
 
 def log(logger, level, prefix, msg, depth=None):
     warnings.warn(
@@ -37,7 +42,7 @@ def log(logger, level, prefix, msg, depth=None):
 class WatchedFileHandler(logging.handlers.WatchedFileHandler):
     def __init__(self, filename):
         self.errors = None  # py38
-        super().__init__(filename)
+        super().__init__(filename, encoding='utf-8')
         # Unfix bpo-26789, in case the fix is present
         self._builtin_open = None
 
@@ -175,6 +180,9 @@ class LogRecord(logging.LogRecord):
         self.perf_info = ""
         self.pid = os.getpid()
         self.dbname = getattr(threading.current_thread(), 'dbname', '?')
+        if time.time.__call__ != real_time:
+            self.faked_created = self.created
+            self.created = real_time()
 
 
 showwarning = None
@@ -269,7 +277,7 @@ def init_logger():
             if os.name == 'posix':
                 handler = WatchedFileHandler(logf)
             else:
-                handler = logging.FileHandler(logf)
+                handler = logging.FileHandler(logf, encoding='utf-8')
         except Exception:
             sys.stderr.write("ERROR: couldn't create the logfile directory. Logging to the standard output.\n")
 

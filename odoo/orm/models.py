@@ -870,7 +870,7 @@ class BaseModel(metaclass=MetaModel):
                 for record, xid in self.env[model].browse(ids).__ensure_xml_id():
                     for i, j in xidmap.pop((record._name, record.id)):
                         lines[i][j] = xid
-            assert not xidmap, "failed to export xids for %s" % ', '.join('{}:{}' % it for it in xidmap.items())
+            assert not xidmap, "failed to export xids for %s" % ', '.join('%s:%s' % it for it in xidmap.items())
 
         if _is_toplevel_call:
             self.env.cr.cache.pop('export_properties_cache', None)
@@ -1604,7 +1604,7 @@ class BaseModel(metaclass=MetaModel):
 
         # delegate the default properties to the properties field
         for field in self._fields.values():
-            if field.type == 'properties':
+            if field.type == 'properties' and not avoid(field):
                 defaults[field.name] = field._add_default_values(self.env, defaults)
 
         return defaults
@@ -2565,7 +2565,7 @@ class BaseModel(metaclass=MetaModel):
         adding the domain corresponding to its values, the groupbys in the
         context and by properly formatting the date/datetime values.
         """
-        for group in lazy_groupby:
+        for group in unique(lazy_groupby):
             field_name = group.split(':')[0].split('.')[0]
             field = self._fields[field_name]
 
@@ -3323,7 +3323,7 @@ class BaseModel(metaclass=MetaModel):
                 **info,
             )
 
-        if isinstance(exc, psycopg2.errors.ForeignKeyViolation):
+        if isinstance(exc, (psycopg2.errors.ForeignKeyViolation, psycopg2.errors.RestrictViolation)):
             if len(columns) != 1:
                 info['field_display'] = info['constraint_name']
             return self.env._(
@@ -4848,7 +4848,8 @@ class BaseModel(metaclass=MetaModel):
                     # computed stored fields with a column
                     # have to be computed before create
                     # s.t. required and constraints can be applied on those fields.
-                    vals[fname] = field.convert_to_write(record[fname], self)
+                    field_value = record.sudo()[fname] if field.compute_sudo else record[fname]
+                    vals[fname] = field.convert_to_write(field_value, self)
                     precomputed.add(field)
 
     @api.model
@@ -5035,19 +5036,31 @@ class BaseModel(metaclass=MetaModel):
                 if not parent_ids.isdisjoint(records._ids):
                     raise UserError(_("Recursion Detected."))
 
-            # update parent_path of all records and their descendants
+            # update parent_path of all records and their descendants. The
+            # descendants were matched with
+            #     AND child.parent_path LIKE concat(node.parent_path, '%')
+            # whose pattern comes from a column, so PostgreSQL gets no index
+            # bounds and scans the table. The range below selects the same rows
+            # from the index: parent_path ends with '/' and '0' is the next
+            # character, so left(parent_path, -1) || '0' closes the range.
+            # The range only holds when the collation compares strings
+            # character by character: others, like glibc's en_US.UTF-8, ignore
+            # the '/' and sort '12/14/' after '120'. These need COLLATE "C",
+            # which only uses an index on parent_path built with COLLATE "C".
+            collate = SQL() if self.pool.has_bytewise_collation else SQL('COLLATE "C"')
             updated = dict(self.env.execute_query(SQL(
                 """ UPDATE %(table)s child
                     SET parent_path = concat(%(prefix)s, substr(child.parent_path,
                             length(node.parent_path) - length(node.id || '/') + 1))
                     FROM %(table)s node
                     WHERE node.id IN %(ids)s
-                    AND child.parent_path LIKE concat(node.parent_path, %(wildcard)s)
+                    AND child.parent_path >= node.parent_path %(collate)s
+                    AND child.parent_path < left(node.parent_path, -1) || '0' %(collate)s
                     RETURNING child.id, child.parent_path """,
                 table=SQL.identifier(self._table),
                 prefix=prefix,
                 ids=tuple(records.ids),
-                wildcard='%',
+                collate=collate,
             )))
 
             # update the cache of updated nodes, and determine what to recompute
@@ -6089,7 +6102,7 @@ class BaseModel(metaclass=MetaModel):
 
             # set inverse fields on new records in the comodel
             if field.relational:
-                inv_recs = self[field.name].filtered(lambda r: not r.id)
+                inv_recs = field.convert_to_record(value, self).filtered(lambda r: not r.id)
                 if not inv_recs:
                     continue
                 # we need to adapt the value of the inverse fields to integrate self into it:

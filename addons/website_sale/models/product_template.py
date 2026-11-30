@@ -12,6 +12,7 @@ from odoo.modules.db import FunctionStatus
 from odoo.tools import float_is_zero, is_html_empty
 from odoo.tools.sql import SQL, column_exists, create_column
 from odoo.tools.translate import html_translate
+from odoo.tools.urls import urljoin as url_join
 
 from odoo.addons.website.models import ir_http
 from odoo.addons.website.tools import text_from_html
@@ -75,6 +76,7 @@ class ProductTemplate(models.Model):
         sanitize_overridable=True,
         sanitize_attributes=False,
         sanitize_form=False,
+        index="trigram",
     )
 
     alternative_product_ids = fields.Many2many(
@@ -177,6 +179,7 @@ class ProductTemplate(models.Model):
     _name_gist_idx = models.Index(lambda registry: get_translated_field_gist_index(registry, "name"))
     _description_gist_idx = models.Index(lambda registry: get_translated_field_gist_index(registry, "description"))
     _description_sale_gist_idx = models.Index(lambda registry: get_translated_field_gist_index(registry, "description_sale"))
+    _description_ecommerce_gist_idx = models.Index(lambda registry: get_translated_field_gist_index(registry, "description_ecommerce"))
     _default_code_gist_idx = models.Index(
         lambda registry: 'USING GIST(unaccent(default_code) gist_trgm_ops)'
         if registry.has_trigram and registry.has_unaccent == FunctionStatus.INDEXABLE
@@ -685,8 +688,12 @@ class ProductTemplate(models.Model):
 
         if combination_info['prevent_zero_price_sale']:
             # If price is zero and prevent_zero_price_sale is enabled we don't want to send any
-            # price information regarding the product
-            combination_info['compare_list_price'] = 0
+            # price information regarding the product, including the price before discount
+            combination_info.update({
+                'compare_list_price': 0,
+                'has_discounted_price': False,
+                'list_price': combination_info['price'],
+            })
 
         return combination_info
 
@@ -977,10 +984,13 @@ class ProductTemplate(models.Model):
 
     def _get_google_analytics_data(self, product, combination_info):
         self.ensure_one()
-        return {
-            'item_id': product.barcode or product.id,
+        item = product._get_google_analytics_item() if product else {
+            'item_id': False,
             'item_name': combination_info['display_name'],
             'item_category': self.categ_id.name,
+        }
+        return {
+            **item,
             'currency': combination_info['currency'].name,
             'price': combination_info['list_price'],
         }
@@ -1058,7 +1068,7 @@ class ProductTemplate(models.Model):
             '@type': 'ProductGroup',
             'name': self.name,
             'image': f'{base_url}{website.image_url(self, "image_1920")}',
-            'url': f'{base_url}{self.website_url}',
+            'url': url_join(base_url, self.env['ir.http']._url_for(self.website_url)),
             'hasVariant': [product._to_markup_data(website) for product in product_variant_ids]
         }
         if self.description_ecommerce:
@@ -1138,7 +1148,11 @@ class ProductTemplate(models.Model):
         if (
             message_operation == 'create'
             and not self.env.user._is_internal()
-            and not self.env['website'].is_view_active('website_sale.product_comment')
         ):
-            return dict.fromkeys(self, 'write')
+            website = self.env['website'].get_current_website()
+            if (
+                self.env.user._is_public()
+                or not website.with_context(website_id=website.id).is_view_active('website_sale.product_comment')
+            ):
+                return dict.fromkeys(self, 'write')
         return super()._mail_get_operation_for_mail_message_operation(message_operation)

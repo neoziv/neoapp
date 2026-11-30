@@ -85,6 +85,7 @@ class AccountMoveLine(models.Model):
     is_storno = fields.Boolean(
         string="Company Storno Accounting",
         compute='_compute_is_storno', store=True, readonly=False, precompute=True,
+        copy=False,
         help="Utility field to express whether the journal item is subject to storno accounting",
     )
     sequence = fields.Integer(compute='_compute_sequence', store=True, readonly=False, precompute=True)
@@ -413,7 +414,7 @@ class AccountMoveLine(models.Model):
     )
     discount = fields.Float(
         string='Discount (%)',
-        digits='Discount',
+        min_display_digits='Discount',
         default=0.0,
     )
     tax_calculation_rounding_method = fields.Selection(
@@ -712,7 +713,7 @@ class AccountMoveLine(models.Model):
 
         return [('account_id', operator, value)]
 
-    @api.depends('move_id.is_storno', 'price_unit', 'quantity')
+    @api.depends('move_id.is_storno', 'display_type', 'price_unit', 'quantity')
     def _compute_is_storno(self):
         for line in self:
             if not line.company_id.account_storno:
@@ -721,7 +722,7 @@ class AccountMoveLine(models.Model):
 
             # For invoice lines, we want to set is_storno based on the sign of the line if the entire move is not storno (not refund)
             # This allows setting is_storno to true or false depending on quantity and price_unit
-            if not line.move_id.is_storno and line in line.move_id.invoice_line_ids and line.quantity * line.price_unit:
+            if not line.move_id.is_storno and line.move_id.is_invoice(True) and line.display_type == 'product' and line.quantity * line.price_unit:
                 line.is_storno = line.quantity * line.price_unit < 0
 
     @api.depends('move_id')
@@ -756,7 +757,9 @@ class AccountMoveLine(models.Model):
     @api.depends('currency_id', 'company_id', 'move_id.invoice_currency_rate', 'move_id.date')
     def _compute_currency_rate(self):
         for line in self:
-            if line.move_id.is_invoice(include_receipts=True):
+            if line.display_type == 'cogs':
+                line.currency_rate = 1.0
+            elif line.move_id.is_invoice(include_receipts=True):
                 line.currency_rate = line.move_id.invoice_currency_rate or 1.0
             elif line.currency_id:
                 line.currency_rate = self.env['res.currency']._get_conversion_rate(
@@ -912,7 +915,7 @@ class AccountMoveLine(models.Model):
         for line in self:
             line.sequence = seq_map.get(line.display_type, 100)
 
-    @api.depends('quantity', 'discount', 'price_unit', 'tax_ids', 'currency_id', 'amount_currency')
+    @api.depends('quantity', 'discount', 'price_unit', 'tax_ids', 'currency_id', 'amount_currency', 'extra_tax_data')
     def _compute_totals(self):
         """ Compute 'price_subtotal' / 'price_total' outside of `_sync_tax_lines` because those values must be visible for the
         user on the UI with draft moves and the dynamic lines are synchronized only when saving the record.
@@ -1004,21 +1007,40 @@ class AccountMoveLine(models.Model):
             else:
                 line.discount_allocation_key = False
 
-    @api.depends('account_id', 'company_id', 'price_unit', 'quantity', 'currency_rate', 'move_id.line_ids.discount', 'move_id.line_ids.analytic_distribution')
+    @api.depends('account_id', 'company_id', 'currency_rate', 'move_id.line_ids.account_id', 'move_id.line_ids.discount', 'move_id.line_ids.analytic_distribution')
     def _compute_discount_allocation_needed(self):
-        line2discounted_amount = {
-            line: [
-                (line.account_id, amount_currency, line.company_currency_id.round(amount_currency / line.currency_rate)),
-                (discount_allocation_account, -amount_currency, -line.company_currency_id.round(amount_currency / line.currency_rate)),
-            ]
-            for line in self.move_id.line_ids
-            if line.display_type == 'product'
-            and (discount_allocation_account := line.move_id._get_discount_allocation_account())
-            and line.account_id != discount_allocation_account
-            and (amount_currency := line.currency_id.round(
-                line.move_id.direction_sign * line.quantity * line.price_unit * line.discount / 100
-            ))
-        }
+        def _get_discount_before_rounding(line):
+            base_line = line.move_id._prepare_product_base_line_for_taxes_computation(line)
+            base_line['discount'] = 0.0
+            self.env['account.tax']._add_tax_details_in_base_line(base_line, line.company_id)
+            price_subtotal = base_line['tax_details']['raw_total_excluded_currency']
+            return line.move_id.direction_sign * price_subtotal * line.discount / 100
+
+        # Round the cumulated discount per account, to avoid summing rounding errors.
+        line2discounted_amount = {}
+        cumulated_discounts = defaultdict(float)
+        for line in self.move_id.line_ids:
+            if not (
+                line.display_type == 'product'
+                and line.discount
+                and (discount_allocation_account := line.move_id._get_discount_allocation_account())
+                and line.account_id != discount_allocation_account
+            ):
+                continue
+            group_key = (line.move_id, line.account_id)
+            previous_amount_currency = line.currency_id.round(cumulated_discounts[group_key])
+            cumulated_discounts[group_key] += _get_discount_before_rounding(line)
+            cumulated_amount_currency = line.currency_id.round(cumulated_discounts[group_key])
+            amount_currency = cumulated_amount_currency - previous_amount_currency
+            amount = (
+                line.company_currency_id.round(cumulated_amount_currency / line.currency_rate)
+                - line.company_currency_id.round(previous_amount_currency / line.currency_rate)
+            )
+            if amount_currency or amount:
+                line2discounted_amount[line] = [
+                    (line.account_id, amount_currency, amount),
+                    (discount_allocation_account, -amount_currency, -amount),
+                ]
 
         distribution_totals = defaultdict(lambda: defaultdict(float))
         for line, discounted_amounts in line2discounted_amount.items():
@@ -1153,7 +1175,7 @@ class AccountMoveLine(models.Model):
                 ]
                 for base_line in aggregated_base_lines:
                     invoice_line = base_line['_invoice_line']
-                    result_per_invoice_line[invoice_line] = {
+                    result_per_invoice_line[invoice_line._origin or invoice_line] = {
                         grouping_key_line: {
                             'name': _("Early Payment Discount (%s)", discount_percentage_name),
                             'amount_currency': 0.0,
@@ -1181,7 +1203,7 @@ class AccountMoveLine(models.Model):
                 )
                 for target_factor, amount_to_distribute in zip(target_factors, amounts_to_distribute):
                     invoice_line = target_factor['base_line']['_invoice_line']
-                    epd_needed = result_per_invoice_line[invoice_line]
+                    epd_needed = result_per_invoice_line[invoice_line._origin or invoice_line]
                     epd_needed[grouping_key_line]['amount_currency'] -= amount_to_distribute
                     epd_needed[grouping_key_counterpart]['amount_currency'] += amount_to_distribute
 
@@ -1192,12 +1214,12 @@ class AccountMoveLine(models.Model):
                 )
                 for target_factor, amount_to_distribute in zip(target_factors, amounts_to_distribute):
                     invoice_line = target_factor['base_line']['_invoice_line']
-                    epd_needed = result_per_invoice_line[invoice_line]
+                    epd_needed = result_per_invoice_line[invoice_line._origin or invoice_line]
                     epd_needed[grouping_key_line]['balance'] -= amount_to_distribute
                     epd_needed[grouping_key_counterpart]['balance'] += amount_to_distribute
 
         for invoice_line in candidate_invoice_lines:
-            epd_needed = result_per_invoice_line[invoice_line]
+            epd_needed = result_per_invoice_line[invoice_line._origin or invoice_line]
             invoice_line.epd_needed = {k: frozendict(v) for k, v in epd_needed.items()}
 
     @api.depends('move_id.move_type', 'balance', 'tax_repartition_line_id', 'tax_ids')
@@ -1874,6 +1896,21 @@ class AccountMoveLine(models.Model):
                 ):
                     lines_to_unreconcile += line
                     st_lines_to_unreconcile += (line.matched_debit_ids.debit_move_id + line.matched_credit_ids.credit_move_id).statement_line_id
+
+            # A draft invoice must not stay reconciled with lines of another commercial partner
+            # once its partner changes.
+            if (
+                line.matching_number
+                and line.parent_state == 'draft'
+                and line.move_id.is_invoice(include_receipts=True)
+                and self.env['account.move']._field_will_change(line, vals, 'partner_id')
+            ):
+                new_commercial_partner = self.env['res.partner'].browse(vals['partner_id']).commercial_partner_id
+                partials = line.matched_debit_ids + line.matched_credit_ids
+                counterparts = (partials.debit_move_id | partials.credit_move_id) - line
+                if counterparts.partner_id.commercial_partner_id - new_commercial_partner:
+                    lines_to_unreconcile += line
+                    st_lines_to_unreconcile += counterparts.statement_line_id
 
         lines_to_unreconcile.remove_move_reconcile()
         for st_line in st_lines_to_unreconcile:
@@ -3559,23 +3596,105 @@ class AccountMoveLine(models.Model):
         Intended to be overriden in localization.
         """
         self.ensure_one()
-        return self.move_id.state == 'posted'
+        return self.move_id.state == 'posted' or self.move_id.payment_state == 'invoicing_legacy'
 
-    def _get_child_lines(self):
-        """
-        Return a tax-wise summary of account move lines linked to section.
-        Groups lines by their tax IDs and computes subtotal and total for each group.
-        """
+    def _get_aml_vals(self, hide_taxes):
         self.ensure_one()
-        children_lines = self.move_id.invoice_line_ids.filtered(lambda l: self in {l.parent_id, l.parent_id.parent_id})
-        subsection_lines = children_lines.filtered(lambda l: l.display_type == 'line_subsection')
-        direct_children_lines = children_lines.filtered(lambda l: l.parent_id == self and l.display_type != 'line_subsection')
+        return {
+            'name': self.name,
+            'product': self.product_id,
+            'taxes': [] if hide_taxes else [tax.tax_label for tax in self.tax_ids if tax.tax_label],
+            'price_subtotal': self.price_subtotal,
+            'price_total': self.price_total,
+            'display_type': self.display_type,
+            'quantity': self.quantity,
+            'line_uom': self.product_uom_id,
+            'product_uom': self.product_id.uom_id,
+            'discount': self.discount,
+        }
+
+    def _get_collapsed_lines(self, children_lines):
+        """
+        Return a tax-wise summary when collapse_composition is enabled.
+        Group product lines by their tax IDs and return one entry per group.
+        """
+        product_lines = children_lines.filtered(lambda l: l.display_type == 'product')
+        result = []
+        for taxes, lines_iter in groupby(product_lines, key=lambda l: l.tax_ids):
+            lines = sum(lines_iter, start=self.env['account.move.line'])
+            tax_labels = [tax.tax_label for tax in taxes if tax.tax_label]
+            subtotal = sum(lines.mapped('price_subtotal'))
+            total = sum(lines.mapped('price_total'))
+            if not subtotal and not total and not tax_labels:
+                continue
+            result.append({
+                'name': self.name,
+                'taxes': tax_labels,
+                'price_subtotal': subtotal,
+                'price_total': total,
+                'display_type': 'product',
+                'quantity': 1,
+                'line_uom': False,
+                'product_uom': False,
+                'discount': 0.0,
+            })
+        return result or [{
+            'name': self.name,
+            'taxes': [],
+            'price_subtotal': 0.0,
+            'price_total': 0.0,
+            'display_type': 'product',
+            'quantity': 0,
+            'line_uom': False,
+            'product_uom': False,
+            'discount': 0.0,
+        }]
+
+    def _get_subsection_lines(self, subsection_line, children_lines):
+        result = []
+        lines_in_subsection = children_lines.filtered(lambda l: l.parent_id == subsection_line)
+        for taxes, lines_iter in groupby(lines_in_subsection, key=lambda l: l.tax_ids):
+            lines = sum(lines_iter, start=self.env['account.move.line'])
+            tax_labels = [tax.tax_label for tax in taxes if tax.tax_label]
+            subtotal = sum(l.price_subtotal for l in lines)
+            total = sum(l.price_total for l in lines)
+            if not subtotal and not total and not tax_labels:
+                continue
+            if subsection_line.collapse_composition or self.collapse_composition:
+                result.append({
+                    'name': subsection_line.name,
+                    'product': False,
+                    'taxes': tax_labels,
+                    'price_subtotal': subtotal,
+                    'price_total': total,
+                    'display_type': 'product',
+                    'quantity': 1,
+                    'line_uom': False,
+                    'product_uom': False,
+                    'discount': 0.0,
+                })
+            else:
+                # add the subsection
+                result.append({
+                    **subsection_line._get_aml_vals(hide_taxes=True),
+                    'product': False,
+                    'price_subtotal': subtotal,
+                    'price_total': total,
+                })
+                # add the subsection children lines
+                for line in lines:
+                    result.append(line._get_aml_vals(hide_taxes=False))
+
+        return result
+
+    def _get_detailed_lines(self, children_lines, direct_children_lines, subsection_lines):
         section_subtotal = sum(l.price_subtotal for l in children_lines)
         section_total = sum(l.price_total for l in children_lines)
+        # section summary
         result = [{
             'name': self.name,
             'product': False,
-            'taxes': [tax.tax_label for tax in children_lines.tax_ids if tax.tax_label] if not self.collapse_prices else [],
+            'taxes': [],
             'price_subtotal': section_subtotal,
             'price_total': section_total,
             'display_type': self.display_type,
@@ -3584,59 +3703,13 @@ class AccountMoveLine(models.Model):
             'product_uom': False,
             'discount': 0.0,
         }]
-        if self.collapse_composition:
-            return result
-
+        # direct children
         for line in direct_children_lines:
-            result.append({
-                'name': line.name,
-                'product': line.product_id,
-                'taxes': [tax.tax_label for tax in line.tax_ids if tax.tax_label],
-                'price_subtotal': line.price_subtotal,
-                'price_total': line.price_total,
-                'display_type': line.display_type,
-                'quantity': line.quantity,
-                'line_uom': line.product_uom_id,
-                'product_uom': line.product_id.uom_id,
-                'discount': line.discount,
-            })
-
+            result.append(line._get_aml_vals(hide_taxes=False))
+        # subsection groups
         for subsection_line in subsection_lines:
-            lines_in_subsection = children_lines.filtered(lambda l: l.parent_id == subsection_line)
-            for taxes, lines_for_tax_group in groupby(lines_in_subsection, key=lambda l: l.tax_ids):
-                lines_for_tax_group = sum(lines_for_tax_group, start=self.env['account.move.line'])
-                tax_labels = [tax.tax_label for tax in taxes if tax.tax_label]
-                subtotal = sum(l.price_subtotal for l in lines_for_tax_group)
-                total = sum(l.price_total for l in lines_for_tax_group)
-                if not subtotal and not tax_labels:
-                    continue
-                if subsection_line.collapse_composition:
-                    result.append({
-                        'name': subsection_line.name,
-                        'product': False,
-                        'taxes': tax_labels,
-                        'price_subtotal': subtotal,
-                        'price_total': total,
-                        'display_type': 'product',
-                        'quantity': 1,
-                        'line_uom': False,
-                        'product_uom': False,
-                        'discount': 0.0,
-                    })
-                else:
-                    for line in subsection_line | lines_for_tax_group:
-                        result.append({
-                            'name': line.name,
-                            'product': line.product_id,
-                            'taxes': tax_labels if (line == subsection_line and not self.collapse_prices) or (line != subsection_line and self.collapse_prices) else [],
-                            'price_subtotal': subtotal if line == subsection_line else line.price_subtotal,
-                            'price_total': total if line == subsection_line else line.price_total,
-                            'display_type': line.display_type,
-                            'quantity': line.quantity,
-                            'line_uom': line.product_uom_id,
-                            'product_uom': line.product_id.uom_id,
-                            'discount': line.discount,
-                        })
+            result.extend(self._get_subsection_lines(subsection_line, children_lines))
+
         return result or [{
             'name': self.name,
             'taxes': [],
@@ -3645,6 +3718,19 @@ class AccountMoveLine(models.Model):
             'quantity': 0,
             'display_type': 'product',
         }]
+
+    def _get_child_lines(self):
+        """Return a formatted list of dicts representing the child lines of the given section or subsection."""
+        self.ensure_one()
+
+        children_lines = self.move_id.invoice_line_ids.filtered(lambda l: self in {l.parent_id, l.parent_id.parent_id})
+        subsection_lines = children_lines.filtered(lambda l: l.display_type == 'line_subsection')
+        direct_children_lines = children_lines.filtered(lambda l: l.parent_id == self and l.display_type != 'line_subsection')
+
+        if self.collapse_composition and self.display_type in ('line_section', 'line_subsection'):
+            return self._get_collapsed_lines(children_lines)
+
+        return self._get_detailed_lines(children_lines, direct_children_lines, subsection_lines)
 
     def get_section_subtotal(self):
         section_lines = self._get_section_lines()
